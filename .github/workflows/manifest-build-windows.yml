@@ -40,10 +40,37 @@ jobs:
           repository: hakoniwalab/hakoniwa-pdu-registry
           path: pdu-registry
 
+      - name: Prepare the vcpkg binary cache
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:RUNNER_TEMP "vcpkg-cache"
+          New-Item -ItemType Directory -Force -Path $cache | Out-Null
+          "VCPKG_DEFAULT_BINARY_CACHE=$cache" >> $env:GITHUB_ENV
+          "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
+          "RUNNER_IMAGE_VERSION=$env:ImageVersion" >> $env:GITHUB_ENV
+
+      # vcpkg install still checks package ABIs and builds any missing ports.
+      - name: Restore vcpkg binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: vcpkg-x64-windows-v1-boost-gtest-${{ env.RUNNER_IMAGE_VERSION }}
+          restore-keys: |
+            vcpkg-x64-windows-v1-boost-gtest-
+
       - name: Install vcpkg dependencies
         shell: pwsh
         run: |
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install boost-asio:x64-windows boost-beast:x64-windows gtest:x64-windows
+
+      - name: Limit parallel MSBuild compiler processes across projects
+        shell: pwsh
+        run: |
+          $limit = [Math]::Min(4, [Environment]::ProcessorCount)
+          "UseMultiToolTask=true" >> $env:GITHUB_ENV
+          "EnforceProcessCountAcrossBuilds=true" >> $env:GITHUB_ENV
+          "CL_MPCount=$limit" >> $env:GITHUB_ENV
+          "MultiProcMaxCount=$limit" >> $env:GITHUB_ENV
 
       - name: Prepare endpoint CI manifest
         working-directory: pdu-endpoint
@@ -55,7 +82,7 @@ jobs:
             type: Release
             dir: build-ci
             shared: false
-            parallel: 2
+            parallel: 4
           bindings:
             python: false
           features:
@@ -99,7 +126,7 @@ jobs:
           build:
             type: Release
             dir: build-ci
-            parallel: 2
+            parallel: 4
           components:
             library: true
             standalone_app: true
