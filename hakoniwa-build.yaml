@@ -6,6 +6,8 @@ build:
   type: Release
   dir: build
   parallel: 0
+  # auto: the host's compiler, Visual Studio on Windows. zig: Windows without it.
+  toolchain: auto
 
 components:
   library: true
@@ -23,3 +25,5 @@ paths:
   pdu_endpoint_root: ""
   hakoniwa_core_root: ""
   vcpkg_root: ""
+  # The directory that holds boost/asio.hpp. Required with zig.
+  boost_include_dir: ""

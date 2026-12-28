@@ -5,10 +5,10 @@ add_executable(bridge_reader bridge_reader.cpp)
 
 target_link_libraries(bridge_writer
   PRIVATE
-  hakoniwa_pdu_endpoint
+  ${HAKO_ENDPOINT_BASE_TARGET}
 )
 
 target_link_libraries(bridge_reader
   PRIVATE
-  hakoniwa_pdu_endpoint
+  ${HAKO_ENDPOINT_BASE_TARGET}
 )
