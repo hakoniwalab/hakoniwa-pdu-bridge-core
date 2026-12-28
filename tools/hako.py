@@ -15,7 +15,7 @@ from typing import Any, Dict, Mapping
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "version": 1,
-    "build": {"type": "Release", "dir": "build", "parallel": 0},
+    "build": {"type": "Release", "dir": "build", "parallel": 0, "toolchain": "auto"},
     "components": {
         "library": True,
         "standalone_app": True,
@@ -23,10 +23,19 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "monitor": True,
     },
     "validation": {"tests": True, "examples": False, "integration_tcp": False},
-    "paths": {"pdu_endpoint_root": "", "hakoniwa_core_root": "", "vcpkg_root": ""},
+    "paths": {
+        "pdu_endpoint_root": "",
+        "hakoniwa_core_root": "",
+        "vcpkg_root": "",
+        "boost_include_dir": "",
+    },
 }
 
 VALID_BUILD_TYPES = {"Debug", "Release", "RelWithDebInfo", "MinSizeRel"}
+# auto: the host's compiler, and Visual Studio on Windows. zig: Windows without it.
+VALID_TOOLCHAINS = {"auto", "zig"}
+# Core PRO installs the CMake toolchain, into the prefix that it shares with Endpoint.
+ZIG_TOOLCHAIN = Path("share") / "hakoniwa" / "cmake" / "zig" / "zig-windows.cmake"
 
 
 class ConfigError(RuntimeError):
@@ -143,6 +152,9 @@ def resolve_config(raw: Mapping[str, Any]) -> Dict[str, Any]:
         raise ConfigError(f"build.type must be one of: {', '.join(sorted(VALID_BUILD_TYPES))}")
     if not isinstance(cfg["build"]["dir"], str) or not cfg["build"]["dir"].strip():
         raise ConfigError("build.dir must be a non-empty string")
+    toolchain = cfg["build"]["toolchain"]
+    if not isinstance(toolchain, str) or toolchain not in VALID_TOOLCHAINS:
+        raise ConfigError("build.toolchain must be auto or zig")
     parallel = cfg["build"]["parallel"]
     if not isinstance(parallel, int) or isinstance(parallel, bool) or parallel < 0:
         raise ConfigError("build.parallel must be a non-negative integer")
@@ -153,9 +165,11 @@ def resolve_config(raw: Mapping[str, Any]) -> Dict[str, Any]:
         for key in keys:
             if not isinstance(cfg[section][key], bool):
                 raise ConfigError(f"{section}.{key} must be true or false")
-    for key in ["pdu_endpoint_root", "hakoniwa_core_root", "vcpkg_root"]:
+    for key in ["pdu_endpoint_root", "hakoniwa_core_root", "vcpkg_root", "boost_include_dir"]:
         if not isinstance(cfg["paths"][key], str):
             raise ConfigError(f"paths.{key} must be a string")
+    if toolchain == "zig" and not cfg["paths"]["boost_include_dir"]:
+        raise ConfigError("build.toolchain=zig requires paths.boost_include_dir")
     if not cfg["components"]["library"] and any(
         cfg["components"][name] for name in ("standalone_app", "hakoniwa_app", "monitor")
     ):
@@ -267,6 +281,41 @@ class BuildContext:
         return self.state_dir or self.repo_root / ".hako"
 
     @property
+    def uses_zig(self) -> bool:
+        return self.cfg["build"]["toolchain"] == "zig"
+
+    @property
+    def boost_include_dir(self) -> Path | None:
+        value = self.cfg["paths"]["boost_include_dir"]
+        return Path(value).expanduser().resolve() if value else None
+
+    @property
+    def toolchain_args(self) -> list[str]:
+        """CMake arguments that select the compiler and where Boost comes from."""
+        args = []
+        if self.uses_zig:
+            args += ["-G", "Ninja", f"-DZIG_DEF_PYTHON={Path(sys.executable).as_posix()}"]
+            if self.endpoint_root:
+                args.append(
+                    f"-DCMAKE_TOOLCHAIN_FILE={(self.endpoint_root / ZIG_TOOLCHAIN).as_posix()}"
+                )
+        elif self.vcpkg_root:
+            args.append(f"-DCMAKE_TOOLCHAIN_FILE={self.vcpkg_root / 'scripts' / 'buildsystems' / 'vcpkg.cmake'}")
+            if self.platform_name == "windows":
+                args.append(f"-DVCPKG_TARGET_TRIPLET={self.arch}-windows")
+        if self.boost_include_dir:
+            args.append(f"-DHAKO_BOOST_INCLUDE_DIR={self.boost_include_dir.as_posix()}")
+        return args
+
+    @property
+    def test_env(self) -> Dict[str, str] | None:
+        """With Zig, the DLLs of Endpoint and Core are found through PATH."""
+        if not self.uses_zig or not self.endpoint_root:
+            return None
+        path = [str(self.endpoint_root / "bin"), os.environ.get("PATH", "")]
+        return {**os.environ, "PATH": os.pathsep.join(path)}
+
+    @property
     def cmake_args(self) -> list[str]:
         cfg = self.cfg
         args = [
@@ -292,11 +341,7 @@ class BuildContext:
             # only the Bridge-specific Core variable is therefore insufficient
             # when Core is installed outside the platform's default prefix.
             args.append(f"-DCMAKE_PREFIX_PATH={';'.join(dependency_prefixes)}")
-        if self.vcpkg_root:
-            args.append(f"-DCMAKE_TOOLCHAIN_FILE={self.vcpkg_root / 'scripts' / 'buildsystems' / 'vcpkg.cmake'}")
-            if self.platform_name == "windows":
-                args.append(f"-DVCPKG_TARGET_TRIPLET={self.arch}-windows")
-        return args
+        return args + self.toolchain_args
 
 
 def create_context(
@@ -304,6 +349,9 @@ def create_context(
 ) -> BuildContext:
     cfg = resolve_config(load_simple_yaml(manifest))
     platform_name, arch = _host_platform()
+    zig = cfg["build"]["toolchain"] == "zig"
+    if zig and platform_name != "windows":
+        raise ConfigError("build.toolchain=zig is for Windows")
     build_dir = Path(cfg["build"]["dir"])
     if not build_dir.is_absolute():
         build_dir = (repo_root / build_dir).resolve()
@@ -316,7 +364,7 @@ def create_context(
         build_dir=build_dir,
         endpoint_root=_find_endpoint_root(cfg, repo_root),
         core_root=_find_core_root(cfg) if cfg["components"]["hakoniwa_app"] else None,
-        vcpkg_root=_find_vcpkg_root(cfg, repo_root),
+        vcpkg_root=None if zig else _find_vcpkg_root(cfg, repo_root),
         state_dir=state_dir.expanduser().resolve() if state_dir is not None else None,
     )
 
@@ -326,7 +374,20 @@ def doctor(ctx: BuildContext) -> tuple[list[str], list[str]]:
     warnings: list[str] = []
     if not shutil.which("cmake"):
         errors.append("CMake was not found on PATH")
-    if ctx.platform_name == "windows" and not (_find_vswhere() or shutil.which("cl.exe")):
+    if ctx.uses_zig:
+        for tool in ("zig", "ninja"):
+            if not shutil.which(tool):
+                errors.append(f"build.toolchain=zig: {tool} was not found on PATH")
+        if ctx.endpoint_root and not (ctx.endpoint_root / ZIG_TOOLCHAIN).is_file():
+            errors.append(
+                "build.toolchain=zig: install Core and Endpoint, both built with Zig, "
+                f"into one prefix; not found: {ctx.endpoint_root / ZIG_TOOLCHAIN}"
+            )
+        if not (ctx.boost_include_dir / "boost" / "asio.hpp").is_file():
+            errors.append(
+                f"paths.boost_include_dir does not hold boost/asio.hpp: {ctx.boost_include_dir}"
+            )
+    elif ctx.platform_name == "windows" and not (_find_vswhere() or shutil.which("cl.exe")):
         errors.append("Visual Studio C++ tools were not found (vswhere.exe/cl.exe unavailable)")
     if not ctx.endpoint_root:
         errors.append(
@@ -336,7 +397,7 @@ def doctor(ctx: BuildContext) -> tuple[list[str], list[str]]:
         errors.append(
             "Hakoniwa Core was requested but not found; set paths.hakoniwa_core_root or HAKONIWA_CORE_ROOT"
         )
-    if ctx.platform_name == "windows" and not ctx.vcpkg_root:
+    if ctx.platform_name == "windows" and not ctx.uses_zig and not ctx.vcpkg_root:
         warnings.append("vcpkg was not found; set paths.vcpkg_root or VCPKG_ROOT if endpoint dependencies require it")
     return errors, warnings
 
@@ -376,7 +437,11 @@ def write_resolved(ctx: BuildContext) -> Path:
         "version": 1,
         "manifest": str(ctx.manifest_path),
         "platform": {"os": ctx.platform_name, "arch": ctx.arch},
-        "build": {"type": ctx.cfg["build"]["type"], "dir": str(ctx.build_dir)},
+        "build": {
+            "type": ctx.cfg["build"]["type"],
+            "dir": str(ctx.build_dir),
+            "toolchain": ctx.cfg["build"]["toolchain"],
+        },
         "components": dict(ctx.cfg["components"]),
         "validation": dict(ctx.cfg["validation"]),
         "resolved_paths": {
@@ -405,7 +470,10 @@ def print_summary(ctx: BuildContext, errors: list[str], warnings: list[str]) -> 
     print(f"  Examples       : {'ON' if ctx.cfg['validation']['examples'] else 'OFF'}")
     print(f"  Endpoint root  : {ctx.endpoint_root or 'not resolved'}")
     print(f"  Hakoniwa Core  : {ctx.core_root if ctx.cfg['components']['hakoniwa_app'] else 'not requested'}")
-    print(f"  vcpkg          : {ctx.vcpkg_root or 'not resolved'}")
+    if ctx.uses_zig:
+        print("  Toolchain      : zig")
+    else:
+        print(f"  vcpkg          : {ctx.vcpkg_root or 'not resolved'}")
     if errors:
         print("\nDoctor errors:")
         for item in errors:
@@ -416,9 +484,9 @@ def print_summary(ctx: BuildContext, errors: list[str], warnings: list[str]) -> 
             print(f"  - {item}")
 
 
-def _run(command: list[str], *, cwd: Path) -> None:
+def _run(command: list[str], *, cwd: Path, env: Mapping[str, str] | None = None) -> None:
     print(">", " ".join(command))
-    subprocess.run(command, cwd=cwd, check=True)
+    subprocess.run(command, cwd=cwd, check=True, env=env)
 
 
 def configure(ctx: BuildContext) -> None:
@@ -439,6 +507,7 @@ def test(ctx: BuildContext) -> None:
         _run(
             ["ctest", "--test-dir", str(ctx.build_dir), "-C", ctx.cfg["build"]["type"], "--output-on-failure"],
             cwd=ctx.repo_root,
+            env=ctx.test_env,
         )
     if ctx.cfg["validation"]["integration_tcp"]:
         raise ConfigError("validation.integration_tcp is reserved for the cross-platform TCP smoke test and is not implemented yet")
@@ -558,7 +627,7 @@ def write_receipt(ctx: BuildContext, install_dir: Path) -> Path:
         dependencies.get("hakoniwa-core-pro", {}).get("build_limits", {})
         or dependencies.get("hakoniwa-pdu-endpoint", {}).get("build_limits", {})
     )
-    compiler = _cmake_cache_value(ctx.build_dir, "CMAKE_CXX_COMPILER")
+    compiler = "zig" if ctx.uses_zig else _cmake_cache_value(ctx.build_dir, "CMAKE_CXX_COMPILER")
     revision = _command_output(["git", "rev-parse", "HEAD"], ctx.repo_root)
     capabilities = {
         "library": ctx.cfg["components"]["library"],

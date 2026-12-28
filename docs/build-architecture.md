@@ -134,7 +134,34 @@ paths:
   pdu_endpoint_root: ""
   hakoniwa_core_root: ""
   vcpkg_root: ""
+  boost_include_dir: ""
 ```
+
+### `build.toolchain`
+
+`auto` (the default) uses the host's compiler: Visual Studio on Windows. `zig` builds on
+Windows with [Zig](https://ziglang.org) and Ninja, both on PATH, without Visual Studio and
+vcpkg:
+
+```yaml
+version: 1
+
+build:
+  toolchain: zig
+
+components:
+  hakoniwa_app: true
+
+paths:
+  pdu_endpoint_root: C:/hakoniwa
+  hakoniwa_core_root: C:/hakoniwa
+  boost_include_dir: C:/boost_1_90_0
+```
+
+- `pdu_endpoint_root` is one prefix that holds Core and Endpoint, both built with Zig. Core
+  installs the CMake toolchain file there.
+- `boost_include_dir` is the directory that holds `boost/asio.hpp`.
+- C++ programs that link the Bridge library must be built with Zig too.
 
 ### `components.library`
 

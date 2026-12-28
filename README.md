@@ -88,6 +88,7 @@ paths:
   pdu_endpoint_root: ""
   hakoniwa_core_root: ""
   vcpkg_root: ""
+  boost_include_dir: ""
 ```
 
 The default configuration is intentionally Core-free. Set `components.hakoniwa_app: true` only when building the Hakoniwa-integrated callback application.
@@ -114,7 +115,8 @@ Platform-specific toolchain details are handled by the resolver:
 
 - Linux: GCC/Clang
 - macOS: AppleClang
-- Windows: MSVC/vswhere, with vcpkg support where needed
+- Windows: MSVC/vswhere, with vcpkg support where needed; or Zig, without Visual Studio
+  and vcpkg ([`build.toolchain`](docs/build-architecture.md#buildtoolchain))
 
 Hakoniwa Core is required only for `hakoniwa_app`.
 
